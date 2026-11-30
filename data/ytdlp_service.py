@@ -157,8 +157,12 @@ class FFmpegTranscodePP(yt_dlp.postprocessor.FFmpegPostProcessor):
                             for chunk in resp.iter_bytes(8 * 1024 * 1024):
                                 out.write(chunk)
             import os
-            if os.path.getsize(temp_file) == 0:
+            if not os.path.exists(temp_file) or os.path.getsize(temp_file) == 0:
                 logger.warning("Remote transcode returned empty file")
+                try:
+                    os.unlink(temp_file)
+                except FileNotFoundError:
+                    pass
                 return False
             logger.info("Remote transcode OK: %s", Path(filepath).name)
             return True
@@ -189,6 +193,8 @@ class FFmpegTranscodePP(yt_dlp.postprocessor.FFmpegPostProcessor):
 
     def run(self, info):
         filepath = info['filepath']
+        if not os.path.exists(filepath) or os.path.getsize(filepath) == 0:
+            raise RuntimeError(f"Downloaded source file is missing or empty: {filepath}")
         vcodec, acodec = self._probe_codec(filepath)
         need_transcode = False
         reason = []
@@ -207,7 +213,6 @@ class FFmpegTranscodePP(yt_dlp.postprocessor.FFmpegPostProcessor):
         # Try the remote hardware-encoder API first (e.g. M1 Max). On any failure
         # (unconfigured, unreachable, error) fall back to local software ffmpeg.
         if self._transcode_remote(filepath, temp_file):
-            import os
             os.replace(temp_file, filepath)
             info['filepath'] = filepath
             return [], info
@@ -219,8 +224,15 @@ class FFmpegTranscodePP(yt_dlp.postprocessor.FFmpegPostProcessor):
             '-movflags', '+faststart',
             temp_file
         ]
-        subprocess.run(cmd, capture_output=True, timeout=3600)
-        import os
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=3600)
+        if result.returncode != 0 or not os.path.exists(temp_file) or os.path.getsize(temp_file) == 0:
+            stderr = (result.stderr or '').strip().splitlines()
+            detail = stderr[-1] if stderr else f'ffmpeg exited with status {result.returncode}'
+            try:
+                os.unlink(temp_file)
+            except FileNotFoundError:
+                pass
+            raise RuntimeError(f'FFmpeg transcoding failed: {detail}')
         os.replace(temp_file, filepath)
         info['filepath'] = filepath
         return [], info

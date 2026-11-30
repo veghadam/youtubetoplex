@@ -7,7 +7,7 @@ from datetime import datetime, timezone
 from sqlalchemy import func, or_, select
 
 from app.database import async_session
-from app.models import AppSetting, Channel, DownloadQueue
+from app.models import AppSetting, Channel, DownloadQueue, Video
 from app.services.channel_service import ChannelService
 from app.services.notification_service import NotificationService
 
@@ -94,6 +94,31 @@ async def _get_scan_skip_queue_above(db) -> int:
     return 0
 
 
+async def _reconcile_orphaned_queue(db) -> int:
+    """Restore queue rows lost by older retry/scan paths.
+
+    A video can be left in ``queued`` state without a DownloadQueue row after
+    an interrupted database update. The queue worker cannot see such a video,
+    so repair the invariant before each scan tick.
+    """
+    result = await db.execute(
+        select(Video)
+        .outerjoin(DownloadQueue, DownloadQueue.video_id == Video.id)
+        .where(Video.status == "queued")
+        .where(Video.monitored == True)
+        .where(Video.is_short == False)
+        .where(Video.is_livestream == False)
+        .where(DownloadQueue.id.is_(None))
+    )
+    videos = result.scalars().all()
+    for video in videos:
+        db.add(DownloadQueue(video_id=video.id, priority=0))
+    if videos:
+        await db.commit()
+        logger.warning("Queue reconciliation restored %d orphaned queued videos", len(videos))
+    return len(videos)
+
+
 async def scan_due_channels():
     """Tick task: scan a bounded number of due channels.
 
@@ -103,6 +128,7 @@ async def scan_due_channels():
     once (default 1 -> <=6/hour) to avoid hammering YouTube.
     """
     async with async_session() as db:
+        await _reconcile_orphaned_queue(db)
         if await _get_scan_paused(db):
             logger.info("Scan tick: paused (scan_paused=true), skipping")
             return

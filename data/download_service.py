@@ -3,7 +3,7 @@ import json
 import logging
 import os
 import shutil
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from uuid import uuid4
 
@@ -142,6 +142,20 @@ class DownloadService:
                 max_age_days = int(json.loads(feature_settings.get("max_video_age_days", "0")) or 0)
             except Exception:
                 max_age_days = 0
+
+            if max_age_days and vdata.upload_date:
+                cutoff = datetime.now(timezone.utc).date() - timedelta(days=max_age_days)
+                if vdata.upload_date < cutoff:
+                    video.status = "skipped"
+                    video.monitored = False
+                    video.error_code = None
+                    video.error_message = None
+                    video.error_details = None
+                    await db.delete(queue_entry)
+                    await db.commit()
+                    logger.info("Skipping old queued video %s (%s): older than %d days",
+                                vdata.video_id, vdata.upload_date, max_age_days)
+                    return False
 
             # Per-channel naming_template takes priority; fall back to global setting
             effective_template = cdata.naming_template
@@ -332,6 +346,9 @@ class DownloadService:
             # location (atomic same-filesystem renames), then remove the temp dir.
             # On failure/stall we deliberately do NOT touch temp_dir - the orphaned
             # yt-dlp thread may still be writing there; the sweeper reclaims it.
+            temp_mp4 = Path(temp_dir) / (Path(output_path).name + ".mp4")
+            if not temp_mp4.exists() or temp_mp4.stat().st_size == 0:
+                raise RuntimeError(f"yt-dlp produced no non-empty MP4: {temp_mp4}")
             final_parent = os.path.dirname(output_path)
             for f in os.listdir(temp_dir):
                 src, dst = os.path.join(temp_dir, f), os.path.join(final_parent, f)
