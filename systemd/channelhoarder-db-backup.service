@@ -1,0 +1,16 @@
+[Unit]
+Description=Snapshot the ChannelHoarder SQLite database
+
+[Service]
+Type=oneshot
+User=devilke
+Group=devilke
+WorkingDirectory=/home/devilke/work/youtubetoplex
+Environment=CH_BACKUP_DB=/ssd-encrypted/services/channelhoarder/config/archiver.db
+Environment=CH_BACKUP_DIR=/ssd-encrypted/services/channelhoarder/state/backups
+Environment=CH_BACKUP_KEEP=10
+ExecStart=/bin/bash /home/devilke/work/youtubetoplex/backup-db.sh
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/ssd-encrypted/services/channelhoarder/state /ssd-encrypted/services/channelhoarder/config

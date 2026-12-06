@@ -6,13 +6,14 @@ anomalies so problems (unexpected pause, stalled queue, growing failures)
 stand out instead of scrolling past.
 """
 import json
+import os
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-BASE = "http://127.0.0.1:8587/api/v1"
-LOG = Path("/home/devilke/youtubetoplex/download_status.log")
-STATE = Path("/home/devilke/youtubetoplex/.download_status_state.json")
+BASE = os.environ.get("CH_STATUS_API", "http://127.0.0.1:8587/api/v1")
+LOG = Path(os.environ.get("CH_STATUS_LOG", "/home/devilke/youtubetoplex/download_status.log"))
+STATE = Path(os.environ.get("CH_STATUS_STATE", "/home/devilke/youtubetoplex/.download_status_state.json"))
 
 
 def _get(path: str):
