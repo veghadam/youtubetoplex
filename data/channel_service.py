@@ -1,5 +1,7 @@
 import asyncio
 import logging
+
+import httpx
 import os
 import re
 import shutil
@@ -17,7 +19,7 @@ from app.services.import_service import scan_folder_for_imports, import_matched_
 from app.services.metadata_service import write_tvshow_nfo
 from app.services.naming_service import build_output_path
 from app.services.notification_service import NotificationService
-from app.services.youtube_api_service import YouTubeAPIService
+from app.services.youtube_api_service import YOUTUBE_API_BASE, YouTubeAPIService
 from app.services.ytdlp_service import YtdlpService
 from app.utils.file_utils import sanitize_filename
 
@@ -267,7 +269,7 @@ class ChannelService:
         # yt-dlp path fetches all tabs (videos/shorts/streams) separately for better classification
         if self.yt_api and supports_api(platform) and not is_playlist:
             try:
-                video_list = await self.yt_api.get_channel_videos(channel.channel_id)
+                video_list = await self._api_channel_videos_incremental(channel)
             except Exception as e:
                 logger.warning("YouTube API failed for %s, falling back to yt-dlp: %s", channel.channel_name, e)
                 video_list = await asyncio.to_thread(
@@ -704,6 +706,91 @@ class ChannelService:
 
         return new_count
 
+    async def _api_channel_videos_incremental(self, channel: Channel) -> list[dict]:
+        """Quota-friendly replacement for YouTubeAPIService.get_channel_videos.
+
+        Upstream pages through a channel's *entire* uploads playlist and fetches
+        durations for every video on every scan: 2 API units per 50 videos, about
+        3,600 units per sweep of this library, against a 10,000/day quota with hourly
+        sweeps. The uploads playlist is newest-first, so stop after the first page
+        whose videos are all already known, and fetch durations only for new videos.
+
+        Returning only the recent part of the list is safe for the callers: new-video
+        detection only looks at unknown IDs, and the reclassify pass treats an
+        existing video missing from the list the same as one present in an API list
+        (API entries carry no tab or live-status data).
+        """
+        api = self.yt_api
+        result = await self.db.execute(
+            select(Video.video_id).where(Video.channel_id == channel.id)
+        )
+        known_ids = {row[0] for row in result.all()}
+
+        channel_id = channel.channel_id or ""
+        # A UC… channel's uploads playlist is UU… - saves a channels.list call per scan.
+        if channel_id.startswith("UC"):
+            uploads_playlist_id = "UU" + channel_id[2:]
+        else:
+            uploads_playlist_id = await api._get_uploads_playlist(channel_id)
+        if not uploads_playlist_id:
+            return []
+
+        videos: list[dict] = []
+        pages = 0
+        page_token = None
+        async with httpx.AsyncClient(timeout=30) as client:
+            while True:
+                params = {
+                    "part": "snippet,contentDetails",
+                    "playlistId": uploads_playlist_id,
+                    "maxResults": 50,
+                    "key": api.api_key,
+                }
+                if page_token:
+                    params["pageToken"] = page_token
+                resp = await client.get(f"{YOUTUBE_API_BASE}/playlistItems", params=params)
+                resp.raise_for_status()
+                data = resp.json()
+                pages += 1
+
+                page_ids = []
+                for item in data.get("items", []):
+                    snippet = item.get("snippet", {})
+                    vid_id = snippet.get("resourceId", {}).get("videoId", "")
+                    if not vid_id:
+                        continue
+                    page_ids.append(vid_id)
+                    content_details = item.get("contentDetails", {})
+                    published = (
+                        content_details.get("videoPublishedAt")
+                        or snippet.get("publishedAt")
+                        or ""
+                    )
+                    videos.append({
+                        "id": vid_id,
+                        "title": snippet.get("title", "Untitled"),
+                        "description": snippet.get("description"),
+                        "upload_date": published[:10].replace("-", "") if published else None,
+                        "thumbnail": api._best_thumbnail(snippet.get("thumbnails", {})),
+                    })
+
+                page_token = data.get("nextPageToken")
+                if not page_token:
+                    break
+                if page_ids and all(v in known_ids for v in page_ids):
+                    break
+
+        new_ids = [v["id"] for v in videos if v["id"] not in known_ids]
+        durations = await api._batch_fetch_durations(new_ids)
+        for v in videos:
+            v["duration"] = durations.get(v["id"])
+
+        logger.info(
+            "YouTube API: %d videos (%d new) from %d page(s) for channel %s",
+            len(videos), len(new_ids), pages, channel_id,
+        )
+        return videos
+
     async def _correct_fallback_dates(self, channel: Channel) -> int:
         """Fix videos whose upload_date was set to their discovered_at date (fallback).
 
@@ -718,6 +805,10 @@ class ChannelService:
             select(Video).where(
                 Video.channel_id == channel.id,
                 func.date(Video.discovered_at) == Video.upload_date,
+                # A video really published on the day it was discovered stays
+                # "suspect" forever, so without this window the same IDs were
+                # re-requested from the API on every hourly scan.
+                Video.discovered_at >= func.datetime("now", "-7 days"),
             )
         )
         suspect_videos = result.scalars().all()
