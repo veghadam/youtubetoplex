@@ -1,6 +1,12 @@
 services:
   channelhoarder:
-    image: ghcr.io/sworcery/channelhoarder:latest
+    # Built locally on top of the upstream image so yt-dlp is current; see Dockerfile.
+    # To pin the upstream image, set BASE_IMAGE (e.g. in an override file) to a digest.
+    build:
+      context: .
+      args:
+        BASE_IMAGE: ghcr.io/sworcery/channelhoarder:latest
+    image: channelhoarder-local:latest
     container_name: channelhoarder
     restart: unless-stopped
     ports:
