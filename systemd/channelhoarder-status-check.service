@@ -1,0 +1,15 @@
+[Unit]
+Description=Log ChannelHoarder download status and flag anomalies
+
+[Service]
+Type=oneshot
+User=devilke
+Group=devilke
+WorkingDirectory=/home/devilke/work/youtubetoplex
+Environment=CH_STATUS_LOG=/ssd-encrypted/services/channelhoarder/logs/download_status.log
+Environment=CH_STATUS_STATE=/ssd-encrypted/services/channelhoarder/state/download_status_state.json
+ExecStart=/usr/bin/python3 /home/devilke/work/youtubetoplex/check_download_status.py
+UMask=0077
+NoNewPrivileges=true
+ProtectSystem=full
+ReadWritePaths=/ssd-encrypted/services/channelhoarder/logs /ssd-encrypted/services/channelhoarder/state
